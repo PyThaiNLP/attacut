@@ -61,11 +61,12 @@ class ConvolutionLayer(nn.Module):
 class BaseModel(nn.Module):
     dataset = None
     @classmethod
-    def load(cls, path, data_config, model_config, with_eval=True):
+    def load(cls, path, data_config, model_config, with_eval=True, device="cpu"):
         model = cls(data_config, model_config)
 
         model_path = "%s/model.pth" % path
-        model.load_state_dict(torch.load(model_path, map_location="cpu"))
+        model.load_state_dict(torch.load(model_path, map_location=device))
+        model.to(device)
 
         log.info("loaded: %s|%s (variables %d)" % (
             model_path,

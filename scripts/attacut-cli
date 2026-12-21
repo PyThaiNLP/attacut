@@ -3,7 +3,7 @@
 """AttaCut: Fast and Reasonably Accurate Word Tokenizer for Thai
 
 Usage:
-  attacut-cli <src> [--dest=<dest>] [--model=<model>] [--num-cores=<num-cores>] [--batch-size=<batch-size>] [--gpu]
+  attacut-cli <src> [--dest=<dest>] [--model=<model>] [--num-cores=<num-cores>] [--batch-size=<batch-size>] [--gpu] [--legacy-threshold]
   attacut-cli [-v | --version]
   attacut-cli [-h | --help]
 
@@ -17,8 +17,11 @@ Options:
   -v --version      Show version
   --num-cores=<num-cores>  Use multiple-core processing [default: 0]
   --batch-size=<batch-size>  Batch size [default: 20]
+  --gpu             Run the model on CUDA
+  --legacy-threshold  Threshold raw logits at 0.5 like before (no sigmoid)
 """
 
+import functools
 import sys
 import os
 
@@ -49,46 +52,42 @@ class AttaCutCLIDataset(Dataset):
           self.src = src
           self.total_lines = utils.wc_l(self.src)
 
-          self.tokenizer = tokenizer
+          self.featurizer = tokenizer.dataset
 
           self.device = device
 
-          self.data = []
           with open(self.src, "r") as fin:
-              for txt in fin:
-                txt = preprocessing.TRAILING_SPACE_RX.sub("", txt)
-
-                tokens, features = self.tokenizer.dataset.make_feature(txt)
-
-                inputs = (
-                    features,
-                    torch.zeros(features[1])  # dummy label when won't need it here
-                )
-
-                (x, seq), labels, _= self.tokenizer.dataset.prepare_model_inputs(
-                  inputs,
-                )
-
-                x = torch.squeeze(x)
-
-                self.data.append((((x, seq), labels), tokens))
+              self.lines = [preprocessing.TRAILING_SPACE_RX.sub("", txt) for txt in fin]
 
       def __len__(self):
           return self.total_lines
 
       def __getitem__(self, idx):
-          return self.data[idx]
+          tokens, features = self.featurizer.make_feature(self.lines[idx])
 
-def collate_fn(tokenizer, batch, device):
+          inputs = (
+              features,
+              torch.zeros(features[1])
+          )
+
+          (x, seq), labels, _= self.featurizer.prepare_model_inputs(
+            inputs,
+          )
+
+          x = x[0]
+
+          return (((x, int(seq[0])), labels), tokens)
+
+def collate_fn(featurizer, batch):
     inputs, tokens = [], []
 
     for x, t in batch:
       inputs.append(x)
       tokens.append(t)
 
-    (x, seq), labels, perm_idx = tokenizer.dataset.collate_fn(inputs)
+    (x, seq), labels, perm_idx = featurizer.collate_fn(inputs)
 
-    return ((x.to(device), seq.to(device)), labels, perm_idx), tokens
+    return ((x, seq), labels, perm_idx), tokens
 
 
 if __name__ == "__main__":
@@ -121,11 +120,11 @@ if __name__ == "__main__":
     print(f"Using {src}")
     print(f"Output: {dest}")
 
-    tokenizer = Tokenizer(model)
+    device = "cuda" if arguments["--gpu"] else "cpu"
+
+    tokenizer = Tokenizer(model, device=device)
 
     total_lines = utils.wc_l(src)
-
-    device = "cuda" if arguments["--gpu"] else "cpu"
 
     if num_cores == 0:
         print(f"Use main process processing for {total_lines} lines")
@@ -139,11 +138,9 @@ if __name__ == "__main__":
       ds,
       batch_size=batch_size,
       shuffle=False,
-      num_workers=0, # only use main process
-      collate_fn=lambda batch: collate_fn(tokenizer, batch, device)
+      num_workers=num_cores,
+      collate_fn=functools.partial(collate_fn, tokenizer.dataset)
     )
-
-    tokenizer.model.to(device)
 
     results = []
 
@@ -152,7 +149,10 @@ if __name__ == "__main__":
         open(dest, "w") as fout:
           for batch in dataloader:
               (x, labels, perm_idx), tokens = batch
+              x = (x[0].to(device), x[1])
               probs = tokenizer.model(x)
+              if not arguments["--legacy-threshold"]:
+                  probs = torch.sigmoid(probs)
 
               preds = probs.cpu().detach().numpy() > 0.5
               max_seq = x[1].max().cpu().detach().numpy()
@@ -166,7 +166,7 @@ if __name__ == "__main__":
                   token = tokens[ori_ix]
 
 
-                  words = preprocessing.find_words_from_preds(token, pred)
+                  words = preprocessing.find_words_from_preds(token, pred) if token else [""]
                   fout.write("%s\n" % SEP.join(words))
 
               tq.update(n=preds.shape[0])
